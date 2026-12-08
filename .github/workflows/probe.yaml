@@ -1,0 +1,91 @@
+name: probe
+
+on:
+  schedule:
+    # GitHub starts scheduled runs hours late and sometimes drops them, so try every 4 hours:
+    # a run on a day that already has its record stops after the plan job.
+    - cron: "23 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A run plans only once the run before it has finished committing.
+concurrency:
+  group: probe
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      date: ${{ steps.plan.outputs.date }}
+      probe: ${{ steps.plan.outputs.probe }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # One record a day (UTC). A day is done once its record is in data/raw/ (published) or
+          # in data/pending/ (held back by a check). A day that failed before that is tried
+          # again by the next run.
+          date=$(date -u +%F)
+          probe=true
+          for dir in raw pending; do
+            if gh api -X GET "repos/$GITHUB_REPOSITORY/contents/data/$dir/$date.tsv" -f ref="$GITHUB_REF_NAME" \
+              --silent 2> "$RUNNER_TEMP/error"; then
+              echo "::notice::nothing to do: data/$dir/$date.tsv exists"
+              probe=false
+            else
+              grep -q "HTTP 404" "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error" >&2; exit 1; }
+            fi
+          done
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          echo "probe=$probe" >> "$GITHUB_OUTPUT"
+
+  probe:
+    needs: plan
+    if: needs.plan.outputs.probe == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Built before the secret is in the environment, so that no build script can read it.
+      - run: cargo build --release --locked
+
+      # Fails when the day is not published or when something needs a look. Whatever it leaves
+      # in data/ is committed either way: a held-back record, or new ranges and groups.
+      - name: Probe
+        run: ./target/release/cloudflare-edge-ip
+        env:
+          CF_BOCE_DOMAIN: ${{ secrets.CF_BOCE_DOMAIN }}
+          EDGE_IP_DATE: ${{ needs.plan.outputs.date }}
+
+      # The day's record, also when it was not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: report
+          path: report/
+          if-no-files-found: ignore
+
+      - name: Commit data/
+        if: ${{ !cancelled() }}
+        env:
+          DATE: ${{ needs.plan.outputs.date }}
+        run: |
+          git add --all data
+          if git diff --cached --quiet; then
+            echo "data/ did not change"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "chore(data): $DATE"
+          # GitHub occasionally answers a push with a 500; the branch may also have moved during the run.
+          for attempt in 1 2 3 4; do
+            git pull --rebase --quiet origin "$GITHUB_REF_NAME" && git push --quiet origin "HEAD:$GITHUB_REF_NAME" && break
+            [ "$attempt" = 4 ] && exit 1
+            sleep $((attempt * 15))
+          done
