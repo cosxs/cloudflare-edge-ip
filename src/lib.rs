@@ -2,9 +2,16 @@
 //!
 //! Every /24 of Cloudflare's public ranges is probed with a domain of the zone (the probe
 //! domain, 拨测域名): a /24 is usable when its addresses answer for that domain. The pipeline is
-//! `ranges → domain check → groups → plan → probe → guard → data directory`. Only [`fetch`] and
-//! [`probe`] touch the network, and only [`store`] writes the data directory.
+//! `ranges → domain check → groups → plan → probe → guard → data directory`.
+//!
+//! Next to it, and independent of it, [`egress()`] lists the /24s that each data center connects
+//! out from. It probes nothing and needs no domain: `ranges → geolocation feed → data centers →
+//! checks → data directory`.
+//!
+//! Only [`fetch`] and [`probe`] touch the network, and only [`store`] writes the data directory.
 
+pub mod colos;
+pub mod egress;
 pub mod fetch;
 pub mod groups;
 pub mod guard;
@@ -31,17 +38,19 @@ use jiff::civil::Date;
 use rustls::ClientConfig;
 use tracing::{info, warn};
 
+use crate::colos::Colos;
+use crate::egress::{Aliases, Egress};
 use crate::fetch::Fetcher;
 use crate::groups::Groups;
 use crate::guard::{Day, Decision};
 use crate::params::{
-    COLLECTORS, CONCURRENCY, DOMAIN_CHECK_DELAY, Limits, PROBE_DEADLINE, RANGES_URL, RETRY_DELAY,
-    ROUTEVIEWS_ARCHIVE, SNAPSHOT_FALLBACKS, SNAPSHOT_INTERVAL, STEP_TIMEOUT,
+    COLLECTORS, COLOS_URL, CONCURRENCY, DOMAIN_CHECK_DELAY, EgressLimits, GEO_URL, Limits, PROBE_DEADLINE,
+    RANGES_URL, RETRY_DELAY, ROUTEVIEWS_ARCHIVE, SNAPSHOT_FALLBACKS, SNAPSHOT_INTERVAL, STEP_TIMEOUT,
 };
 use crate::probe::{Dial, Prober};
 use crate::ranges::Ranges;
 use crate::record::Record;
-use crate::secret::BoceDomain;
+use crate::secret::{BoceDomain, Redactor};
 use crate::store::Store;
 use crate::table::Table;
 
@@ -186,39 +195,44 @@ fn publish(store: &Store, table: &Table, history: &[Record]) -> Result<()> {
 /// A change is used at once, and raises an alarm.
 fn load_ranges(config: &Config, store: &Store, alarms: &mut Vec<String>) -> Result<Ranges> {
     let net = &config.net;
+    let (ranges, saved) = current_ranges(&net.fetcher, net.retry_delay, &net.ranges_url, store)?;
+    if let Some(saved) = saved.as_ref().filter(|saved| **saved != ranges) {
+        let only_in = |a: &Ranges, b: &Ranges| {
+            let nets: Vec<String> =
+                a.nets().iter().filter(|net| !b.nets().contains(net)).map(ToString::to_string).collect();
+            if nets.is_empty() { "nothing".to_owned() } else { nets.join(", ") }
+        };
+        alarms.push(format!(
+            "the public ranges changed: added {}, removed {}",
+            only_in(&ranges, saved),
+            only_in(saved, &ranges)
+        ));
+    }
+    if saved.as_ref() != Some(&ranges) {
+        store.write(store::RANGES, &ranges.render())?;
+    }
+    Ok(ranges)
+}
+
+/// The public ranges to use now, fetched or else saved, and the saved ones. Saves nothing.
+fn current_ranges(
+    fetcher: &Fetcher,
+    retry_delay: Duration,
+    url: &str,
+    store: &Store,
+) -> Result<(Ranges, Option<Ranges>)> {
     let saved =
         store.read(store::RANGES)?.map(|text| Ranges::parse(&text)).transpose().context(store::RANGES)?;
-    let fetched = fetch::retry(net.retry_delay, &net.ranges_url, || {
+    let fresh = fetch::retry(retry_delay, url, || {
         let mut json = String::new();
-        net.fetcher.open(&net.ranges_url)?.read_to_string(&mut json)?;
+        fetcher.open(url)?.read_to_string(&mut json)?;
         Ranges::from_api(&json)
     });
-    match (fetched, saved) {
-        (Ok(fresh), saved) => {
-            if let Some(saved) = saved.as_ref().filter(|saved| **saved != fresh) {
-                let only_in = |a: &Ranges, b: &Ranges| {
-                    let nets: Vec<String> = a
-                        .nets()
-                        .iter()
-                        .filter(|net| !b.nets().contains(net))
-                        .map(ToString::to_string)
-                        .collect();
-                    if nets.is_empty() { "nothing".to_owned() } else { nets.join(", ") }
-                };
-                alarms.push(format!(
-                    "the public ranges changed: added {}, removed {}",
-                    only_in(&fresh, saved),
-                    only_in(saved, &fresh)
-                ));
-            }
-            if saved.as_ref() != Some(&fresh) {
-                store.write(store::RANGES, &fresh.render())?;
-            }
-            Ok(fresh)
-        }
+    match (fresh, saved) {
+        (Ok(fresh), saved) => Ok((fresh, saved)),
         (Err(e), Some(saved)) => {
             warn!("the public ranges could not be fetched, using the saved ones: {e:#}");
-            Ok(saved)
+            Ok((saved.clone(), Some(saved)))
         }
         (Err(e), None) => Err(e.context("the public ranges could not be fetched and none are saved")),
     }
@@ -280,4 +294,141 @@ pub fn fetch_groups(net: &Net, now: Timestamp, ranges: &Ranges) -> Result<Groups
         }
     }
     Err(failure)
+}
+
+/// What a run of [`egress()`] works with.
+pub struct EgressConfig {
+    /// The data directory, see [`store`].
+    pub data: PathBuf,
+    /// Receives the summary of the run, and the list when it is not published.
+    pub report: PathBuf,
+    /// The day the list is dated.
+    pub today: Date,
+    pub limits: EgressLimits,
+    /// A person has seen that the list differs a lot from the previous one and wants it published.
+    pub accept_change: bool,
+    pub ranges_url: String,
+    pub geo_url: String,
+    pub colos_url: String,
+    pub fetcher: Fetcher,
+    pub retry_delay: Duration,
+}
+
+impl EgressConfig {
+    /// For the real sources.
+    pub fn public(data: PathBuf, report: PathBuf, today: Date, fetcher: Fetcher) -> Self {
+        Self {
+            data,
+            report,
+            today,
+            limits: EgressLimits::default(),
+            accept_change: false,
+            ranges_url: RANGES_URL.to_owned(),
+            geo_url: GEO_URL.to_owned(),
+            colos_url: COLOS_URL.to_owned(),
+            fetcher,
+            retry_delay: RETRY_DELAY,
+        }
+    }
+}
+
+/// The name of the run's summary in the report directory.
+pub const EGRESS_SUMMARY: &str = "egress.md";
+
+/// Makes the day's egress list and publishes it if it passes its checks. `Err` means that it
+/// was not published: the previous list stays. Either way the report directory gets a summary,
+/// and the data directory at most a newer copy of the data centers.
+pub fn egress(config: &EgressConfig) -> Result<()> {
+    let report = Store::new(&config.report, Redactor::default());
+    let mut summary = String::new();
+    let outcome = make_egress(config, &report, &mut summary);
+    if let Err(e) = &outcome {
+        if summary.is_empty() {
+            summary = format!("## Egress list of {}\n", config.today);
+        }
+        summary = format!("{summary}\n**Not published**, the previous list stays: {e:#}\n");
+    }
+    report.write(EGRESS_SUMMARY, &summary)?;
+    outcome
+}
+
+fn make_egress(config: &EgressConfig, report: &Store, summary: &mut String) -> Result<()> {
+    let store = Store::new(&config.data, Redactor::default());
+    let mut notes = Vec::new();
+
+    // The same ranges as the table's. Saving them and telling that they changed is the table's
+    // business: doing it here would hide the change from its next run.
+    let (ranges, _) = current_ranges(&config.fetcher, config.retry_delay, &config.ranges_url, &store)?;
+    let colos = load_colos(config, &store, &mut notes)?;
+    let aliases = store
+        .read(store::ALIASES)?
+        .map_or_else(|| Ok(Aliases::default()), |tsv| Aliases::parse(&tsv).context(store::ALIASES))?;
+    let previous =
+        store.read(store::EGRESS)?.map(|json| Egress::parse(&json)).transpose().context(store::EGRESS)?;
+    if let Some(previous) = previous.as_ref().filter(|previous| previous.date > config.today) {
+        bail!("the list of {} is newer than today, {}", previous.date, config.today);
+    }
+    let feed = fetch::retry(config.retry_delay, &config.geo_url, || config.fetcher.text(&config.geo_url))
+        .context("the geolocation feed could not be fetched")?;
+
+    let directory = colos.directory();
+    if !directory.unknown_countries().is_empty() {
+        let names: Vec<&str> = directory.unknown_countries().iter().map(String::as_str).collect();
+        notes.push(format!("countries of the status page without a code here: {}", names.join(", ")));
+    }
+    let built = egress::build(config.today, &feed, &ranges, &directory, &aliases);
+    if config.accept_change {
+        notes.push("a change from the previous list was accepted by hand".to_owned());
+    }
+    *summary = egress::summary(&built, &notes);
+    for city in &built.unmatched {
+        warn!(country = %city.country, city = %city.city, slash24s = city.slash24s, "no data center for the city");
+    }
+
+    let problems = egress::check(&built, previous.as_ref(), &config.limits, config.accept_change);
+    if !problems.is_empty() {
+        report.write(store::EGRESS, &built.egress.render())?;
+        bail!("the egress list fails its checks:\n- {}", problems.join("\n- "));
+    }
+    store.write(store::EGRESS, &built.egress.render())?;
+    info!(
+        colos = built.egress.colos.len(),
+        slash24s = built.egress.slash24s(),
+        cities = built.cities,
+        unmatched = built.unmatched.len(),
+        date = %built.egress.date,
+        "egress list published"
+    );
+    Ok(())
+}
+
+/// The data centers of the status page, or the copy saved by an earlier run when the page
+/// cannot be fetched.
+fn load_colos(config: &EgressConfig, store: &Store, notes: &mut Vec<String>) -> Result<Colos> {
+    let saved = match store.read(store::COLOS)?.map(|json| Colos::parse(&json)) {
+        Some(Err(e)) => {
+            warn!("the saved data centers cannot be read: {e:#}");
+            None
+        }
+        Some(Ok(saved)) => Some(saved),
+        None => None,
+    };
+    let url = &config.colos_url;
+    let fetched = fetch::retry(config.retry_delay, url, || Colos::from_status(&config.fetcher.text(url)?));
+    match (fetched, saved) {
+        (Ok(fresh), saved) => {
+            if saved.as_ref() != Some(&fresh) {
+                store.write(store::COLOS, &fresh.render()?)?;
+            }
+            Ok(fresh)
+        }
+        (Err(e), Some(saved)) => {
+            warn!("the status page could not be fetched, using the saved data centers: {e:#}");
+            notes.push("the status page could not be fetched, the saved data centers were used".to_owned());
+            Ok(saved)
+        }
+        (Err(e), None) => {
+            Err(e.context("the status page could not be fetched and no data centers are saved"))
+        }
+    }
 }

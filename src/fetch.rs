@@ -1,4 +1,5 @@
-//! Downloads of public data: Cloudflare's ranges and RIB snapshots. The probes are in `probe`.
+//! Downloads of public data: Cloudflare's ranges, RIB snapshots, and the sources of the egress
+//! list. The probes are in `probe`.
 
 use std::fs;
 use std::io::Read;
@@ -8,9 +9,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use oneio::OneIoError;
+use oneio::{OneIo, OneIoError};
+use reqwest::header::HeaderValue;
 
-use crate::params::{DOWNLOAD_ATTEMPTS, SNAPSHOT_DELAY, SNAPSHOT_INTERVAL};
+use crate::params::{DOWNLOAD_ATTEMPTS, MAX_TEXT, SNAPSHOT_DELAY, SNAPSHOT_INTERVAL, USER_AGENT};
 
 /// Opens URLs, decompressing by file extension.
 #[derive(Debug, Default)]
@@ -29,7 +31,7 @@ impl Fetcher {
             // Resumes with range requests when a long download drops.
             return Ok(oneio::get_resumable_http_reader(url)?);
         };
-        let name = url.split_once("://").map_or(url, |(_, rest)| rest).replace('/', "_");
+        let name = cache_name(url);
         let path = dir.join(&name);
         if !path.exists() {
             fs::create_dir_all(dir)?;
@@ -39,6 +41,33 @@ impl Fetcher {
         }
         Ok(oneio::get_reader(utf8(&path)?)?)
     }
+
+    /// The text at `url`, asked for with a common client's `User-Agent`: some of Cloudflare's
+    /// hosts turn away requests that do not name a client they know.
+    pub fn text(&self, url: &str) -> Result<String> {
+        let client = OneIo::builder().user_agent(HeaderValue::from_static(USER_AGENT)).build()?;
+        let reader: Box<dyn Read> = match &self.cache {
+            None => Box::new(client.get_http_reader_raw(url)?),
+            Some(dir) => {
+                let path = dir.join(cache_name(url));
+                if !path.exists() {
+                    fs::create_dir_all(dir)?;
+                    let partial = dir.join(format!("{}.part", cache_name(url)));
+                    client.download(url, utf8(&partial)?)?;
+                    fs::rename(&partial, &path)?;
+                }
+                Box::new(fs::File::open(&path)?)
+            }
+        };
+        let mut text = String::new();
+        let read = reader.take(MAX_TEXT + 1).read_to_string(&mut text)?;
+        anyhow::ensure!(read as u64 <= MAX_TEXT, "more than {MAX_TEXT} bytes");
+        Ok(text)
+    }
+}
+
+fn cache_name(url: &str) -> String {
+    url.split_once("://").map_or(url, |(_, rest)| rest).replace('/', "_")
 }
 
 /// Runs `read` until it succeeds or the file turns out to be missing, at most `DOWNLOAD_ATTEMPTS`

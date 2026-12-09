@@ -4,7 +4,10 @@
 //! - `ranges.txt`: the public ranges as last fetched, used when they cannot be fetched;
 //! - `groups.tsv`: the announced prefixes of the last RIB snapshot;
 //! - `raw/<date>.tsv`: the last `HISTORY` valid records;
-//! - `pending/<date>.tsv`: the records held back by a failed check.
+//! - `pending/<date>.tsv`: the records held back by a failed check;
+//! - `egress.json`: the published egress list, and the "previous list" of the next run;
+//! - `colos.json`: the data centers as last fetched, used when they cannot be fetched;
+//! - `colo-aliases.tsv`: kept by hand, never written here.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -21,6 +24,9 @@ pub const RANGES: &str = "ranges.txt";
 pub const GROUPS: &str = "groups.tsv";
 pub const RAW: &str = "raw";
 pub const PENDING: &str = "pending";
+pub const EGRESS: &str = "egress.json";
+pub const COLOS: &str = "colos.json";
+pub const ALIASES: &str = "colo-aliases.tsv";
 
 pub struct Store {
     root: PathBuf,

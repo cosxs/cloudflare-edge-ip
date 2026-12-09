@@ -33,6 +33,18 @@ pub const MIN_PEER_ASNS: usize = 2;
 /// More specific prefixes do not take part in grouping.
 pub const MAX_PREFIX_LEN: u8 = 24;
 
+/// Cloudflare's geolocation feed: `prefix,country,region,city,postal`, one prefix per line. The
+/// entries inside the public ranges are the addresses its data centers connect out from.
+pub const GEO_URL: &str = "https://api.cloudflare.com/local-ip-ranges.csv";
+/// Cloudflare's status page lists every data center as a component named like
+/// `Frankfurt, Germany - (FRA)`, with the city spelled as in the geolocation feed.
+pub const COLOS_URL: &str = "https://www.cloudflarestatus.com/api/v2/components.json";
+/// A status page that lists fewer data centers than this is taken for a broken one, and the
+/// saved copy is used instead. It listed 346 on 2026-12-09.
+pub const MIN_LISTED_COLOS: usize = 200;
+/// The geolocation feed and the status page are read up to this size; the feed is about 6 MB.
+pub const MAX_TEXT: u64 = 64 * 1024 * 1024;
+
 /// Downloads are tried this many times, waiting `RETRY_DELAY` times the attempt number in between.
 pub const DOWNLOAD_ATTEMPTS: u32 = 3;
 pub const RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -84,3 +96,45 @@ impl Default for Limits {
         Self { min_completed: 99, min_stable: 95, max_drop: 20, min_usable: 500, same_batch: 90 }
     }
 }
+
+/// Pre-publish limits of the egress list, see `egress`.
+#[derive(Clone, Copy, Debug)]
+pub struct EgressLimits {
+    /// A list with fewer data centers than this is never published. There were 313 on 2026-12-09.
+    pub min_colos: usize,
+    /// Nor one with fewer /24s. There were 1,762 on 2026-12-09.
+    pub min_slash24s: usize,
+    /// Percent of the cities that may be left without a data center.
+    pub max_unmatched: usize,
+    /// Percent by which the number of data centers may fall from the previous list.
+    pub max_colo_drop: usize,
+    /// Percent by which the number of /24s may differ from the previous list, either way.
+    pub max_slash24_change: usize,
+}
+
+impl Default for EgressLimits {
+    fn default() -> Self {
+        Self {
+            min_colos: 200,
+            min_slash24s: 1000,
+            max_unmatched: 10,
+            max_colo_drop: 10,
+            max_slash24_change: 20,
+        }
+    }
+}
+
+/// Egress /24s whose data center was confirmed on 2026-12-09 from the `CF-Ray` of real requests.
+/// A list that places one of them elsewhere, or lacks it, is not published.
+pub const KNOWN_EGRESS: [(&str, &str); 10] = [
+    ("162.158.108.0/24", "SIN"),
+    ("172.70.188.0/24", "SIN"),
+    ("172.70.142.0/24", "SIN"),
+    ("162.159.108.0/24", "NRT"),
+    ("172.70.49.0/24", "NRT"),
+    ("104.22.193.0/24", "LAX"),
+    ("162.158.110.0/24", "FRA"),
+    ("104.23.166.0/24", "AMS"),
+    ("162.158.193.0/24", "HKG"),
+    ("162.159.98.0/24", "HKG"),
+];

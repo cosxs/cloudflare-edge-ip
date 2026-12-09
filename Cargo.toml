@@ -3,7 +3,7 @@ name = "cloudflare-edge-ip"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Daily table of the Cloudflare IPv4 /24s that serve a zone, grouped by BGP prefix"
+description = "Daily table of the Cloudflare IPv4 /24s that serve a zone, grouped by BGP prefix, and of its egress /24s by data center"
 repository = "https://github.com/cosxs/cloudflare-edge-ip"
 license = "MIT"
 publish = false
@@ -12,6 +12,7 @@ publish = false
 anyhow = "1"
 bgpkit-parser = "0.22"
 fastrand = "2"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 ipnet = { version = "2.10", features = ["serde"] }
 jiff = { version = "0.2", features = ["serde"] }
 oneio = { version = "0.26", default-features = false, features = ["https", "bz"] }
