@@ -3,9 +3,14 @@ name: probe
 on:
   schedule:
     # GitHub starts scheduled runs hours late and sometimes drops them, so try every 4 hours:
-    # a run on a day that already has its record stops after the plan job.
+    # a run on a day that already has its record and its egress list stops after the plan job.
     - cron: "23 */4 * * *"
   workflow_dispatch:
+    inputs:
+      accept-egress-change:
+        description: Publish the egress list although it differs a lot from the previous one
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,10 +26,12 @@ jobs:
     outputs:
       date: ${{ steps.plan.outputs.date }}
       probe: ${{ steps.plan.outputs.probe }}
+      egress: ${{ steps.plan.outputs.egress }}
     steps:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          ACCEPT: ${{ inputs.accept-egress-change }}
         run: |
           # One record a day (UTC). A day is done once its record is in data/raw/ (published) or
           # in data/pending/ (held back by a check). A day that failed before that is tried
@@ -40,29 +47,62 @@ jobs:
               grep -q "HTTP 404" "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error" >&2; exit 1; }
             fi
           done
+          # One egress list a day too: the day is done once data/egress.json is dated today. A
+          # list that failed its checks is made again by the next run, and by a manual run
+          # that accepts the change.
+          egress=true
+          if listed=$(gh api -X GET "repos/$GITHUB_REPOSITORY/contents/data/egress.json" -f ref="$GITHUB_REF_NAME" \
+            -H "Accept: application/vnd.github.raw+json" --jq .date 2> "$RUNNER_TEMP/error"); then
+            if [ "$listed" = "$date" ] && [ "$ACCEPT" != true ]; then
+              echo "::notice::nothing to do: data/egress.json is of $date"
+              egress=false
+            fi
+          else
+            grep -q "HTTP 404" "$RUNNER_TEMP/error" || { cat "$RUNNER_TEMP/error" >&2; exit 1; }
+          fi
           echo "date=$date" >> "$GITHUB_OUTPUT"
           echo "probe=$probe" >> "$GITHUB_OUTPUT"
+          echo "egress=$egress" >> "$GITHUB_OUTPUT"
 
   probe:
     needs: plan
-    if: needs.plan.outputs.probe == 'true'
+    if: needs.plan.outputs.probe == 'true' || needs.plan.outputs.egress == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Built before the secret is in the environment, so that no build script can read it.
-      - run: cargo build --release --locked
+      - id: build
+        run: cargo build --release --locked
 
-      # Fails when the day is not published or when something needs a look. Whatever it leaves
-      # in data/ is committed either way: a held-back record, or new ranges and groups.
+      # Fails when the day is not published or when something needs a look. Whatever the run
+      # leaves in data/ is committed either way: a held-back record, or new ranges and groups.
       - name: Probe
+        if: needs.plan.outputs.probe == 'true'
         run: ./target/release/cloudflare-edge-ip
         env:
           CF_BOCE_DOMAIN: ${{ secrets.CF_BOCE_DOMAIN }}
           EDGE_IP_DATE: ${{ needs.plan.outputs.date }}
 
-      # The day's record, also when it was not published.
+      # The egress list is made whatever became of the probe, and does not get the secret.
+      # Fails when the list is not published: data/egress.json then stays as it was.
+      - name: Egress list
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && needs.plan.outputs.egress == 'true' }}
+        run: ./target/release/cloudflare-edge-ip egress
+        env:
+          EDGE_IP_DATE: ${{ needs.plan.outputs.date }}
+          EDGE_IP_EGRESS_ACCEPT: ${{ inputs.accept-egress-change }}
+
+      # The cities that got no data center, to complete data/colo-aliases.tsv with.
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f report/egress.md ]; then
+            cat report/egress.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # The day's record and egress list, also when they were not published.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

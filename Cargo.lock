@@ -226,6 +226,7 @@ dependencies = [
  "anyhow",
  "bgpkit-parser",
  "fastrand",
+ "icu_normalizer",
  "ipnet",
  "jiff",
  "oneio",
